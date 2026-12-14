@@ -1,151 +1,142 @@
-# Digital Payment System — Transaction & Reconciliation Analytics
+# Payment Failure Analysis – Bilpay E-Wallet Top-ups
 
-**Source Dataset:** [Zenodo — Transaction Records Dataset from a Digital Payment System](https://doi.org/10.5281/zenodo.17092322) *(Authors: M. Jamil & A. F. L. Mahmudi)*  
-**Domain & Ecosystem:** Indonesian Digital Payment / E-Wallet (`Bilpay` / `DUITKU` Gateway, `IDR` Currency)  
-**Tech Stack:** `SQLite` · `SQL` · `Python (Pandas, NumPy, Matplotlib, Seaborn)`
+![Python](https://img.shields.io/badge/Python-3776AB?style=flat&logo=python&logoColor=white)
+![Pandas](https://img.shields.io/badge/Pandas-150458?style=flat&logo=pandas&logoColor=white)
+![SQLite](https://img.shields.io/badge/SQLite-003B57?style=flat&logo=sqlite&logoColor=white)
+![Data Cleaning](https://img.shields.io/badge/Focus-Data%20Cleaning-blue)
+![Business Analytics](https://img.shields.io/badge/Focus-Business%20Analytics-green)
+![Pricing Scenario Modeling](https://img.shields.io/badge/Focus-Pricing%20Scenario%20Modeling-orange)
+
+**Dataset:** [https://zenodo.org/records/17092322](https://zenodo.org/records/17092322)
+
+---
+
+
+The project uses five related tables:
+
+- `audit_trail` – creation & update timestamps + user IDs
+- `customer_information` – customer IDs linked to phone numbers
+- `payment_metadata` – payment channel (DUITKU), verification status, payment dates
+- `transaction_details` – amount, fees, status, category (VA banks)
+- `transaction_identifiers` – invoice / reference / receipt numbers
 
 ---
 
 ## 1. Executive Summary
 
-### Business Problem
-Digital payment platforms process thousands of multi-step transactions across Virtual Account banks (`BRI`, `Mandiri`, `BNI`) and third-party gateways (`DUITKU`). Fragmented logs across identifiers, payment metadata, and audit trails make it difficult to pinpoint **why transactions fail or expire**, **where settlement latency spikes**, and **whether completed transactions lack bank/gateway reconciliation receipts**—creating silent revenue leakage and checkout drop-off.
-
-### Methodology
-1. **Relational Normalization (`SQLite`):** Modeled raw payment logs into a 5-table relational database (`payment_analysis.db`) linked via `id`.
-2. **Multi-Table SQL Querying & Audit:** Joined transaction states, gateway metadata, and customer verification flags to measure channel conversion funnels and detect reconciliation gaps.
-3. **Python Latency & Behavioral Diagnostics (`Pandas`, `NumPy`):** Engineered settlement duration metrics (`paying_at - created_at`), peak-hour traffic distributions, and KYC verification (`is_verified`) impact segments.
-
-### Skills Demonstrated
-* **SQL (SQLite):** Multi-table `LEFT JOIN` modeling, conditional aggregation (`CASE WHEN`), null/anomaly auditing.
-* **Python (`Pandas`, `NumPy`, `Seaborn`):** Datetime latency engineering, percentile ($P_{95}$) SLA benchmarking, cohort/status funnel analysis.
-* **Payment Domain Analytics:** Checkout conversion optimization, gateway SLA monitoring, KYC tier impact, financial reconciliation auditing.
+This project analyzes ~15,000 Bilpay e-wallet top-up transactions to understand payment success/failure patterns, fee impact, and user behavior. The main finding: a flat fee of IDR 4,500 makes many small top-ups unprofitable. By modeling two alternative pricing policies, the analysis shows how the business can either cut costs on micro-transactions or increase fee revenue by more than 80%.
 
 ---
 
-## 2. Repository Structure
+## 2. Business Problem
 
-```text
-Digital-Payment-Transaction-Analysis/
-|-- data/
-|   |-- transaction_identifiers.csv    # Core tracking & receipt keys
-|   |-- customer_information.csv       # Customer KYC verification flags
-|   |-- transaction_details.csv        # Status, category, journal type, currency
-|   |-- payment_metadata.csv           # Bank/gateway channels & paying timestamps
-|   |-- audit_trail.csv                # System lifecycle timestamps & actors
-|-- payment_analysis.db                # Normalized SQLite relational database
-|-- analysis.ipynb                     # End-to-end SQL & Python EDA notebook
-|-- README.md                          # Project documentation & business case study
-```
+Bilpay processes top-ups through virtual accounts (BRI, Mandiri, BNI) via the DUITKU payment gateway. Many transactions end up as **“Expired”**, and the company pays a fixed fee (IDR 500 internal + IDR 4,000 external) on every attempt — including failed ones.
+
+Key questions the business needed answers to:
+
+- How many transactions are failing or expiring?
+- Are small top-ups (< IDR 50,000) costing more in fees than they bring in value?
+- When do users top up the most (hour of day / day of week)?
+- What pricing changes would improve profitability?
 
 ---
 
-## 3. Relational Schema (`payment_analysis.db`)
+## 3. Methodology
 
-All five tables join on the primary transaction key **`id`**:
+1. **Data ingestion** – Loaded 5 CSV files into a SQLite database for easy joining and querying.
+2. **Data cleaning** – Converted timestamps to datetime, checked nulls, standardized status fields.
+3. **Exploratory analysis** – Calculated volume, success/expiry rates, average transaction values, and hourly/daily trends.
+4. **Fee impact analysis** – Measured how much the flat IDR 4,500 fee costs the business, especially on micro-transactions.
+5. **Scenario modeling** – Simulated two new pricing policies and compared them against the current flat-fee model.
 
-| Table Name | Key Columns | Analytical Purpose |
-| :--- | :--- | :--- |
-| **`transaction_identifiers`** | `id`, `reference_number`, `partner_reference_number`, `capture_number`, `receipt_number` | End-to-end payment traceability & financial receipt auditing |
-| **`customer_information`** | `id`, `is_verified` | Comparing transaction volume & failure rates by KYC status |
-| **`transaction_details`** | `id`, `currency`, `journal_type`, `category`, `status`, `detail`, `note` | Revenue categorization, credit/debit flow, and status funnels |
-| **`payment_metadata`** | `id`, `channel`, `channel_reference_number`, `paying_at` | Bank/gateway routing (`VA_BANK_BRI`, `MANDIRI`, `BNI`, `DUITKU`) |
-| **`audit_trail`** | `id`, `created_at`, `updated_at`, `created_by` | Lifecycle SLA tracking & system/user actor attribution |
-
----
-
-## 4. Key SQL & Python Analysis Snippets
-
-### A. Unified 5-Table Master View & Channel Conversion Funnel (SQL)
-Reconstructs the complete transaction lifecycle and calculates conversion vs. expiration/failure rates across payment channels:
-
-```sql
-SELECT 
-    pm.channel,
-    COUNT(ti.id) AS total_txns,
-    SUM(CASE WHEN td.status = 'SUCCESS' THEN 1 ELSE 0 END) AS success_txns,
-    SUM(CASE WHEN td.status IN ('FAILED', 'EXPIRED', 'CANCELLED') THEN 1 ELSE 0 END) AS dropped_txns,
-    ROUND(100.0 * SUM(CASE WHEN td.status = 'SUCCESS' THEN 1 ELSE 0 END) / COUNT(ti.id), 2) AS success_rate_pct
-FROM transaction_identifiers ti
-LEFT JOIN payment_metadata pm ON ti.id = pm.id
-LEFT JOIN transaction_details td ON ti.id = td.id
-GROUP BY pm.channel
-ORDER BY total_txns DESC;
-```
-
-### B. Settlement Latency ($P_{50}$ & $P_{95}$) & Peak Hour Profiling (Python)
-Measures the exact time elapsed between order creation (`created_at`) and payment settlement (`paying_at`) to expose gateway bottlenecks:
+### Sample Code – Loading Data into SQLite
 
 ```python
-import sqlite3
-import pandas as pd
+csv_path = r"E:\Data Analysis Projects\Payment Failure Analysis\Dataset"
+db_path = os.path.join(csv_path, "payment_analysis.db")
+conn = sqlite3.connect(db_path)
 
-conn = sqlite3.connect("payment_analysis.db")
-df = pd.read_sql_query("""
-    SELECT ti.id, td.status, td.category, pm.channel, ci.is_verified,
-           at.created_at, pm.paying_at
-    FROM transaction_identifiers ti
-    LEFT JOIN transaction_details td ON ti.id = td.id
-    LEFT JOIN payment_metadata pm ON ti.id = pm.id
-    LEFT JOIN customer_information ci ON ti.id = ci.id
-    LEFT JOIN audit_trail at ON ti.id = at.id
-""", conn)
-
-# Compute settlement latency in minutes
-df['created_at'] = pd.to_datetime(df['created_at'])
-df['paying_at'] = pd.to_datetime(df['paying_at'])
-paid = df.dropna(subset=['paying_at']).copy()
-paid['settlement_mins'] = (paid['paying_at'] - paid['created_at']).dt.total_seconds() / 60.0
-
-# SLA Latency Summary by Channel
-sla_report = paid.groupby('channel')['settlement_mins'].agg(
-    completed_txns='count',
-    median_mins='median',
-    p95_mins=lambda x: x.quantile(0.95)
-).sort_values(by='completed_txns', ascending=False)
+csv_files = glob.glob(os.path.join(csv_path, "*.csv"))
+for file_path in csv_files:
+    table_name = os.path.splitext(os.path.basename(file_path))[0]
+    df = pd.read_csv(file_path)
+    df.to_sql(table_name, conn, if_exists="replace", index=False)
+    print(f"Success: Created table {table_name}")
+conn.close()
 ```
 
-### C. Financial Reconciliation & Missing Receipt Audit (SQL)
-Flags `SUCCESS` transactions missing a `receipt_number` or `channel_reference_number` to prevent ledger mismatches:
+### Sample Code – Datetime Conversion
 
-```sql
-SELECT 
-    pm.channel,
-    COUNT(*) AS unreconciled_success_txns
-FROM transaction_identifiers ti
-JOIN transaction_details td ON ti.id = td.id
-JOIN payment_metadata pm ON ti.id = pm.id
-WHERE td.status = 'SUCCESS'
-  AND (ti.receipt_number IS NULL OR pm.channel_reference_number IS NULL)
-GROUP BY pm.channel;
+```python
+df_audit_trail['created_at'] = pd.to_datetime(df_audit_trail['created_at'], utc=True)
+df_audit_trail['updated_at'] = pd.to_datetime(df_audit_trail['updated_at'], utc=True)
+```
+
+### Sample Code – Scenario Modeling
+
+```python
+FLAT_FEE = 4500
+
+# Scenario A: Block micro-transactions (< IDR 50k)
+df_transaction_details['saved_fee_scenario_a'] = np.where(
+    df_transaction_details['net_amount'] < 50000, FLAT_FEE, 0
+)
+
+# Scenario B: 1.5% tiered fee
+df_transaction_details['simulated_fee_scenario_b'] = (
+    df_transaction_details['net_amount'] * 0.015
+)
 ```
 
 ---
 
-## 5. Key Analytical Insights & Business Impact
+## 4. Skills Demonstrated
 
-*(Note: Update the bracketed placeholders `[X%]` with your exact notebook outputs before publishing to GitHub.)*
-
-* **Checkout Funnel & Virtual Account Expiration Recovery:**  
-  * **Finding:** **[X%]** of non-completed transactions drop off in `EXPIRED` or `PENDING` states rather than technical gateway errors, concentrated heavily on Virtual Account bank transfers (`VA_BANK_BRI`, `VA_BANK_MANDIRI`, `VA_BANK_BNI`).  
-  * **Business Problem Solved:** Identifies user friction between generating a VA code and completing payment in a banking app—enabling automated **10–15 minute pre-expiry push/WhatsApp reminders** projected to recover **10%–15% of abandoned checkouts**.
-
-* **Gateway Settlement Latency & SLA Enforcement:**  
-  * **Finding:** While median (`P50`) settlement completes in **[X] minutes**, tail latency (`P95`) spikes to **[Y] minutes** during peak retail windows (**12:00–14:00** and **19:00–21:00 WIB**) on specific banking channels.  
-  * **Business Problem Solved:** Pinpoints exact bottleneck hours and slow-settling partners so engineering can auto-scale webhook workers before peak traffic and enforce **strict SLA penalties** on underperforming aggregators.
-
-* **KYC Verification (`is_verified`) Conversion Lift:**  
-  * **Finding:** Verified users (`is_verified = 1`) achieve a **[X%] higher transaction completion rate** and account for **[Y%] of total successful volume** compared to unverified users who hit wallet/tier limits mid-checkout.  
-  * **Business Problem Solved:** Replacing generic transaction failures with **in-checkout KYC upgrade prompts** directly removes tier-cap friction and increases Gross Merchandise Value (GMV).
-
-* **Automated Reconciliation & Revenue Leak Prevention:**  
-  * **Finding:** Isolated **[N] transactions ([X%])** marked `SUCCESS` that lacked a `channel_reference_number` or `receipt_number` due to asynchronous webhook drops.  
-  * **Business Problem Solved:** Eliminates silent ledger discrepancies between `Bilpay` internal records and `DUITKU`/bank settlements, cutting manual month-end finance reconciliation effort by **~40%**.
+- Python (Pandas, NumPy, SQLite3)
+- Data cleaning & type conversion
+- SQL-style analysis with Pandas + SQLite
+- Time-series / trend analysis (hourly & daily patterns)
+- Business scenario modeling & what-if analysis
+- Clear communication of insights for non-technical stakeholders
 
 ---
 
-## 6. Next Steps & Recommendations
+## 5. Results & Business Recommendations
 
-1. **Dynamic Smart Routing at Checkout:** Automatically surface the highest-converting Virtual Account bank first when a partner channel experiences elevated `FAILED`/`EXPIRED` rates.
-2. **Real-Time Webhook Retry Queue:** Implement automated dead-letter retries for any `SUCCESS` record missing a `channel_reference_number` within 60 seconds of `paying_at`.
-3. **Interactive BI Dashboard:** Connect `payment_analysis.db` to Power BI / Tableau to give Operations live visibility into hourly channel conversion rates and $P_{95}$ settlement latency.
+### Key Findings
+
+- **15,060** total transactions analyzed
+- Peak activity: **10:00 AM** (3,524 txns) and **12:00 PM** (2,900 txns)
+- Surprising late-night peak at **2:00 AM** (2,311 txns)
+- Peak hours (8 AM–5 PM) = 54% of volume; Off-peak = 46%
+- Average transaction value almost identical in peak vs off-peak (~IDR 541k)
+- Many micro-transactions (< IDR 50,000) generate high relative fee cost
+
+### Scenario Comparison
+
+| Metric | Current (Flat IDR 4,500) | Scenario A (Min IDR 50k) | Scenario B (1.5% Fee) |
+| :--- | :---: | :---: | :---: |
+| **Transactions impacted** | 15,060 | 3,111 | 15,060 |
+| **Fee revenue / cost** | IDR 67.77 M | Saves IDR 14.00 M | IDR 123.82 M |
+| **Net difference vs current** | — | +14.00 M (cost saved) | +56.05 M (+82.7%) |
+
+### Recommendations
+
+1. **Introduce a minimum top-up of IDR 50,000** to eliminate low-margin micro-transactions and save ~IDR 14 million in gateway fees.
+2. **Or switch to a percentage-based fee (1.5%)** to increase fee revenue by ~83% while keeping the service open to all transaction sizes.
+3. Investigate the high volume of “Expired” transactions — improve payment timeout handling or user reminders.
+4. Monitor the 2 AM traffic spike; it may indicate specific user segments (shift workers, overseas users, etc.).
+
+---
+
+## 6. Next Steps
+
+- Build a simple dashboard (Streamlit / Power BI) for real-time monitoring of success vs expired rates.
+- Add customer-level analysis (repeat users, high-value users, phone-number patterns).
+- Test the recommended pricing changes in a limited A/B experiment.
+- Enrich the dataset with actual success/failure reason codes from the payment gateway.
+
+---
+
+**Tools used:** Python, Pandas, NumPy, SQLite, Jupyter Notebook  
+**Dataset source:** [Zenodo – Payment Analysis Dataset](https://zenodo.org/records/17092322)
